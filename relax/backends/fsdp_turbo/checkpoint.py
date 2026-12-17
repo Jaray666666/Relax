@@ -273,6 +273,15 @@ def _load_empty_optimizer_state(model: torch.nn.Module, optimizer: torch.optim.O
 
 # DCP sharded path (default).
 
+def _has_dcp_model_state_hook(optimizer) -> bool:
+    """Whether the optimizer carries model weights in its own DCP hook.
+
+    Host Engram tables (DeepSeek-V4.1) are model weights owned by the sparse
+    optimizer, so they must be saved even when only model state is requested.
+    """
+    return callable(getattr(optimizer, "dcp_model_state_dict", None))
+
+
 if _HAS_DCP:
 
     class _AppState(Stateful):
@@ -282,24 +291,40 @@ if _HAS_DCP:
         then ``load_state_dict`` formalizes the restore.
         """
 
-        def __init__(self, model: torch.nn.Module, optimizer: torch.optim.Optimizer | None, rollout_id: int = 0):
+        def __init__(
+            self,
+            model: torch.nn.Module,
+            optimizer: torch.optim.Optimizer | None,
+            rollout_id: int = 0,
+            include_optim: bool = True,
+        ):
             self.model = model
             self.optimizer = optimizer
             self.rollout_id = int(rollout_id)
+            self.include_optim = bool(include_optim)
             self.initialize_optimizer = False
             self.saved_optimizer_keys: set[str] | None = None
 
         def state_dict(self) -> dict[str, Any]:
             from torch.distributed.checkpoint.state_dict import get_state_dict
 
+            # An optimizer that owns model weights (Host Engram tables) supplies
+            # the complete state dict itself; the plain path stays unchanged.
+            hook_name = "dcp_state_dict" if self.include_optim else "dcp_model_state_dict"
+            custom_state_dict = getattr(self.optimizer, hook_name, None)
+            if callable(custom_state_dict):
+                state = custom_state_dict(self.model)
+                state["rollout_id"] = self.rollout_id
+                return state
+            optimizer = self.optimizer if self.include_optim else None
             # Sharded defaults avoid materializing the ~95 GiB VP table in full.
-            if self.optimizer is None or not self.optimizer.state and not self.initialize_optimizer:
+            if optimizer is None or not optimizer.state and not self.initialize_optimizer:
                 from torch.distributed.checkpoint.state_dict import get_model_state_dict
 
                 model_sd = get_model_state_dict(self.model)
-                optim_sd = self.optimizer.state_dict() if self.optimizer is not None else None
+                optim_sd = optimizer.state_dict() if optimizer is not None else None
             else:
-                model_sd, optim_sd = get_state_dict(self.model, self.optimizer)
+                model_sd, optim_sd = get_state_dict(self.model, optimizer)
             # Frozen replicated tables are rebuilt from HF and need no checkpoint copy.
             dropped = _find_frozen_ngram_param_names(self.model) & model_sd.keys()
             for key in dropped:
@@ -311,7 +336,7 @@ if _HAS_DCP:
                     f"'{sorted(dropped)[0]}'); they are re-materialized from the HF dir on resume"
                 )
             state = {"model": model_sd, "rollout_id": self.rollout_id}
-            if self.optimizer is not None:
+            if optimizer is not None:
                 state["optim"] = optim_sd
             return state
 
@@ -322,6 +347,14 @@ if _HAS_DCP:
                 set_optimizer_state_dict,
             )
 
+            # Mirror the save hook so Engram tables land back in their owner.
+            hook_name = "load_dcp_state_dict" if self.include_optim else "load_dcp_model_state_dict"
+            custom_load_state_dict = getattr(self.optimizer, hook_name, None)
+            if callable(custom_load_state_dict):
+                custom_load_state_dict(state_dict, self.model, strict=self.include_optim)
+                self.rollout_id = int(state_dict.get("rollout_id", 0))
+                return
+            optimizer = self.optimizer if self.include_optim else None
             model_sd = state_dict.get("model", {})
             optim_sd = state_dict.get("optim", {})
             if self.saved_optimizer_keys is not None:
@@ -332,8 +365,8 @@ if _HAS_DCP:
                 }
             if not state_dict.get("optim", {}).get("state"):
                 set_model_state_dict(self.model, model_sd, options=StateDictOptions(strict=False))
-                if self.optimizer is not None:
-                    _load_empty_optimizer_state(self.model, self.optimizer, state_dict["optim"])
+                if optimizer is not None:
+                    _load_empty_optimizer_state(self.model, optimizer, state_dict["optim"])
                 self.rollout_id = int(state_dict.get("rollout_id", 0))
                 return
             # Re-inject skipped frozen tables so strict restore sees a complete mapping.
@@ -358,8 +391,8 @@ if _HAS_DCP:
                     f"signature after the DCP load ({e}); values were already landed in place "
                     "by the DCP reader itself"
                 )
-            if self.optimizer is not None:
-                set_optimizer_state_dict(self.model, self.optimizer, optim_sd, options=StateDictOptions(strict=False))
+            if optimizer is not None:
+                set_optimizer_state_dict(self.model, optimizer, optim_sd, options=StateDictOptions(strict=False))
             self.rollout_id = int(state_dict.get("rollout_id", 0))
 
     class _OptimStateTolerantLoadPlanner(DefaultLoadPlanner):
@@ -404,24 +437,35 @@ if _HAS_DCP:
             return super().create_local_plan()
 
     def _save_dcp(
-        output_dir: str, model: torch.nn.Module, optimizer: torch.optim.Optimizer | None, rollout_id: int
+        output_dir: str,
+        model: torch.nn.Module,
+        optimizer: torch.optim.Optimizer | None,
+        rollout_id: int,
+        *,
+        include_optim: bool = True,
     ) -> None:
         """Save local shards; published ``.metadata`` certifies all ranks
         finished."""
         with _checkpoint_write_phase():
             os.makedirs(output_dir, exist_ok=True)
         dcp.save(
-            {"app": _AppState(model, optimizer, rollout_id)},
+            {"app": _AppState(model, optimizer, rollout_id, include_optim=include_optim)},
             checkpoint_id=output_dir,
             process_group=get_gloo_group(),
         )
 
-    def _load_dcp(load_dir: str, model: torch.nn.Module, optimizer: torch.optim.Optimizer | None) -> int:
+    def _load_dcp(
+        load_dir: str,
+        model: torch.nn.Module,
+        optimizer: torch.optim.Optimizer | None,
+        *,
+        include_optim: bool = True,
+    ) -> int:
         """Resume DCP shards in place and return ``saved_rollout_id + 1``.
 
         Host memory stays at one local shard per rank.
         """
-        app = _AppState(model, optimizer, 0)
+        app = _AppState(model, optimizer, 0, include_optim=include_optim)
         metadata = dcp.FileSystemReader(load_dir).read_metadata()
         if optimizer is not None and not any(path[:2] == ("app", "optim") for path in metadata.planner_data.values()):
             raise ValueError("Checkpoint has no optimizer state; use --no-load-optim to restore weights only")
@@ -671,7 +715,10 @@ def save_checkpoint(
             "the legacy HF gather path"
         )
     if use_dcp:
-        _save_dcp(output_dir, model, saved_optimizer, rollout_id)
+        # Always hand the optimizer to the DCP writer: Host Engram tables are
+        # model weights behind its hook, so they must be saved even when only
+        # model state is requested.
+        _save_dcp(output_dir, model, optimizer, rollout_id, include_optim=not args.no_save_optim)
         if Envs.RELAX_FSDPTURBO_CKPT_EXPORT_HF:
             _export_hf_weights(output_dir, model, optimizer, rollout_id)
         # Publish the resume marker only after every rank finishes writing.
@@ -844,6 +891,9 @@ def load_checkpoint(
     if selection[1] is not None:
         raise ValueError(f"Checkpoint discovery failed: {selection[1]}")
     load_dir = selection[0]
+    # Keep the optimizer reference for its model-state hook; the flag only
+    # controls whether the moments are restored.
+    hook_optimizer = optimizer
     if args.no_load_optim:
         optimizer = None
     if not os.path.isdir(load_dir):
@@ -862,7 +912,12 @@ def load_checkpoint(
                 f"[fsdp_turbo] load_checkpoint: {load_dir} is a DCP sharded checkpoint but "
                 "torch.distributed.checkpoint is unavailable in this build; cannot resume it"
             )
-        resumed_rollout_id = _load_dcp(load_dir, model, optimizer)
+        resumed_rollout_id = _load_dcp(
+            load_dir,
+            model,
+            hook_optimizer if _has_dcp_model_state_hook(hook_optimizer) else optimizer,
+            include_optim=not args.no_load_optim,
+        )
         _restore_lr_scheduler(load_dir, lr_scheduler)
         return resumed_rollout_id
 

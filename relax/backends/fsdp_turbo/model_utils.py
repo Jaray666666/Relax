@@ -141,6 +141,92 @@ def _cp_shard_targets(targets: torch.Tensor, group, local_positions: int) -> tor
     return split_tensor_to_group(targets, group, dim=1)
 
 
+def _kv_cp_context() -> tuple[Any, int, int]:
+    """Return ``(group, rank, size)`` for KV-AllGather CP, else ``(None, 0, 1)``.
+
+    DeepSeek-V4.1 keeps the *complete* sample on every rank: the model embeds
+    the tokens and fuses images first, then selects its contiguous sequence
+    shard inside ``forward``. Relax therefore feeds unsharded inputs and only
+    shards the next-token targets and supervision masks so they line up with
+    the local logits.
+    """
+    if not (dist.is_available() and dist.is_initialized()):
+        return None, 0, 1
+    try:
+        from fsdp_turbo.distributed.parallel_state import get_parallel_state
+
+        state = get_parallel_state()
+        size = int(state.get_kvallgather_group_size())
+    except Exception:
+        return None, 0, 1
+    if size <= 1:
+        return None, 0, 1
+    group = state.get_kvallgather_group()
+    return group, int(dist.get_rank(group)), size
+
+
+def _kv_cp_shard(tensor: torch.Tensor, group, dim: int = 1) -> torch.Tensor:
+    """Take this rank's contiguous shard with the model's own splitter."""
+    from fsdp_turbo.distributed.context_parallel.batch import split_tensor_to_group
+
+    return split_tensor_to_group(tensor, group, dim)
+
+
+def _kv_cp_local_mask(mask: torch.Tensor, group, sequence_length: int) -> torch.Tensor:
+    """Pad a supervised mask to the sequence length and take this rank's shard."""
+    if mask.numel() < sequence_length:
+        mask = torch.nn.functional.pad(mask, (0, sequence_length - mask.numel()), value=0.0)
+    elif mask.numel() > sequence_length:
+        mask = mask[:sequence_length]
+    return _kv_cp_shard(mask, group, dim=0)
+
+
+def _kv_cp_pad_multiple(model) -> int:
+    """Right-padding granularity required by DeepSeek-V4.1 KV-AllGather CP.
+
+    ``prepare_cp_inputs`` requires equal shards per rank and every compression
+    ratio to divide the local length, i.e. the sequence must be padded to
+    ``cp_size * lcm(compress_ratios > 1)``.
+    """
+    import math
+
+    _group, _rank, size = _kv_cp_context()
+    if size <= 1:
+        return 1
+    ratios = None
+    getter = globals().get("_deepseek_v41_model_args")
+    if callable(getter):
+        try:
+            model_args = getter(model)
+        except Exception:
+            model_args = None
+        if model_args is not None:
+            ratios = getattr(model_args, "compress_ratios", None)
+    if ratios is None:
+        inner = getattr(model, "model", model)
+        config = getattr(inner, "config", None)
+        text_config = getattr(config, "text_config", config)
+        ratios = getattr(text_config, "compress_ratios", None) if text_config is not None else None
+    ratio = 1
+    for value in ratios or ():
+        value = int(value)
+        if value > 1:
+            ratio = value * ratio // math.gcd(value, ratio)
+    return size * ratio
+
+
+def _kv_cp_pad_inputs(input_ids, attention_mask, multiple: int, pad_id: int = 0):
+    """Right-pad a batch to the CP granularity; padding is never supervised."""
+    length = int(input_ids.size(1))
+    target = ((length + multiple - 1) // multiple) * multiple
+    if target == length:
+        return input_ids, attention_mask
+    pad = target - length
+    input_ids = torch.nn.functional.pad(input_ids, (0, pad), value=int(pad_id))
+    attention_mask = torch.nn.functional.pad(attention_mask, (0, pad), value=0)
+    return input_ids, attention_mask
+
+
 def _forward_token_nll(
     model: torch.nn.Module,
     input_ids: torch.Tensor,
@@ -157,6 +243,12 @@ def _forward_token_nll(
     model's contiguous shard exactly once.
     """
     _ensure_mm_token_type_ids(model, input_ids, model_kwargs)
+    kv_group, _kv_rank, kv_size = _kv_cp_context()
+    if kv_size > 1 and sft_targets is not None:
+        raise ValueError(
+            "KV-AllGather CP does not support the chunked sft_targets fast path; "
+            "disable memory.chunk_loss for this run."
+        )
     # Route labels only to MTP; the main head uses the chunked NLL below.
     labels = model_kwargs.pop("labels", None)
     mtp_loss_mask = model_kwargs.pop("mtp_loss_mask", None)
@@ -180,15 +272,22 @@ def _forward_token_nll(
     logits = model(input_ids=input_ids, attention_mask=attention_mask, **forward_kwargs).logits
 
     ulysses_group, _ulysses_rank, ulysses_size = _ulysses_cp_context()
-    if ulysses_size > 1:
+    cp_group = kv_group if kv_size > 1 else ulysses_group
+    cp_size = kv_size if kv_size > 1 else ulysses_size
+    if cp_size > 1:
         batch_size = input_ids.size(0)
         # Build global next-token targets before sharding; -100 ignores padding and the last position.
         targets = torch.full(input_ids.shape, -100, dtype=torch.long, device=input_ids.device)
         targets[:, :-1] = input_ids[:, 1:]
-        targets = _cp_shard_targets(targets, ulysses_group, logits.size(1))
+        if kv_size > 1:
+            # The model already selected its contiguous shard after image fusion,
+            # so follow the same splitter instead of padding to a group multiple.
+            targets = _kv_cp_shard(targets, cp_group, dim=1)
+        else:
+            targets = _cp_shard_targets(targets, cp_group, logits.size(1))
         if logits.size(1) != targets.size(1):
             raise ValueError(
-                "Ulysses CP shape mismatch: local logits cover "
+                "CP shape mismatch: local logits cover "
                 f"{logits.size(1)} positions but the target shard has {targets.size(1)}. "
                 "The model forward must shard the fused sequence post-fusion across "
                 "the ulysses group (qwen4_exp: built into fsdp_turbo's consolidated "
@@ -275,6 +374,90 @@ def _ensure_mm_token_type_ids(model: torch.nn.Module, input_ids: torch.Tensor, m
     if video_token_id is not None:
         token_type_ids[input_ids == int(video_token_id)] = 2
     mm_kwargs["mm_token_type_ids"] = token_type_ids
+
+
+def _deepseek_v41_model_args(model: torch.nn.Module):
+    """Return the FSDPTurbo V4.1 model args, or ``None`` for other models.
+
+    ``vision_downsample_ratio`` is unique to V4.1's fused ViT/aligner, so it is
+    the capability probe used to pick the multimodal collate.
+    """
+    inner = getattr(model, "model", model)
+    model_args = getattr(inner, "model_args", None)
+    return model_args if getattr(model_args, "vision_downsample_ratio", None) is not None else None
+
+
+def _collate_multimodal_inputs_v41(
+    multimodal_train_inputs: Sequence[Mapping[str, Any] | None],
+    microbatch: Sequence[int],
+    input_ids: torch.Tensor,
+    device: torch.device,
+    *,
+    downsample_ratio: int,
+) -> dict[str, Any]:
+    """Convert Relax's V4.1 image tensors into FSDPTurbo ImageInput records.
+
+    Relax stores ``pixel_values`` as concatenated ViT patches, ``image_grid_hws``
+    as ``(n_vit_h, n_vit_w)``, and ``image_spans`` as ``(start, token_count)``.
+    FSDPTurbo expects one ``ImageInput`` per image plus a token-type plane.
+    """
+    from fsdp_turbo.models.deepseek.deepseek_v41.image_processor import (
+        ImageInput,
+        image_token_types,
+    )
+
+    images: list[list[ImageInput] | None] = []
+    token_types = torch.full_like(input_ids, -1, device=device)
+    for row, sample_index in enumerate(microbatch):
+        mm = multimodal_train_inputs[sample_index]
+        if mm is None:
+            images.append(None)
+            continue
+        pixel_values = torch.as_tensor(mm["pixel_values"], device=device)
+        grids = torch.as_tensor(mm["image_grid_hws"], device=device, dtype=torch.long)
+        spans = torch.as_tensor(mm["image_spans"], device=device, dtype=torch.long)
+        sample_images: list[ImageInput] = []
+        patch_offset = 0
+        for grid, span in zip(grids.tolist(), spans.tolist(), strict=True):
+            n_vit_h, n_vit_w = int(grid[0]), int(grid[1])
+            start, count = int(span[0]), int(span[1])
+            patch_count = n_vit_h * n_vit_w
+            patches = pixel_values[patch_offset : patch_offset + patch_count]
+            patch_offset += patch_count
+            types = image_token_types(
+                math.ceil(n_vit_h / downsample_ratio), math.ceil(n_vit_w / downsample_ratio)
+            )
+            sample_images.append(ImageInput(start, patches, n_vit_h, n_vit_w, types))
+            token_types[row, start : start + count] = types.to(device)
+        images.append(sample_images)
+    return {"images": images, "token_types": token_types}
+
+
+def _collate_multimodal_for_model(
+    model: torch.nn.Module,
+    multimodal_train_inputs: Sequence[Mapping[str, Any] | None] | None,
+    microbatch: Sequence[int],
+    input_ids: torch.Tensor,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Pick the multimodal collate from model capability, not data shape."""
+    if multimodal_train_inputs is None:
+        return {}
+    model_args = _deepseek_v41_model_args(model)
+    if model_args is None:
+        return _collate_multimodal_inputs(
+            multimodal_train_inputs,
+            microbatch,
+            device,
+            preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
+        )
+    return _collate_multimodal_inputs_v41(
+        multimodal_train_inputs,
+        microbatch,
+        input_ids,
+        device,
+        downsample_ratio=int(model_args.vision_downsample_ratio),
+    )
 
 
 def _collate_multimodal_inputs(
@@ -885,13 +1068,6 @@ def sft_microbatch_loss(
     """
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
-    mm_kwargs = _collate_multimodal_inputs(
-        rollout_data.get("multimodal_train_inputs"),
-        microbatch,
-        device,
-        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
-    )
-
     eos_token_id = None
     for candidate in (model, getattr(model, "model", None)):  # unwrap FSDPTurbo
         config = getattr(candidate, "config", None)
@@ -904,6 +1080,17 @@ def sft_microbatch_loss(
         if eos_token_id is not None:
             break
     input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device, pad_id_token=eos_token_id)
+    cp_multiple = _kv_cp_pad_multiple(model)
+    if cp_multiple > 1:
+        # V4.1 CP needs equal shards and every compression ratio to divide the
+        # local length; per-token multimodal tensors are built from this padded
+        # ``input_ids`` below, so they stay aligned.
+        input_ids, attention_mask = _kv_cp_pad_inputs(
+            input_ids, attention_mask, cp_multiple, 0 if eos_token_id is None else eos_token_id
+        )
+    mm_kwargs = _collate_multimodal_for_model(
+        model, rollout_data.get("multimodal_train_inputs"), microbatch, input_ids, device
+    )
     mtp_labels = None
     mtp_loss_mask = None
     if mtp_loss_scaling:
@@ -926,28 +1113,36 @@ def sft_microbatch_loss(
     )
 
     ulysses_group, _ulysses_rank, ulysses_size = _ulysses_cp_context()
+    kv_group, _kv_rank, kv_size = _kv_cp_context()
+    cp_group = kv_group if kv_size > 1 else ulysses_group
+    cp_size = kv_size if kv_size > 1 else ulysses_size
     nll_sums: list[torch.Tensor] = []
     token_counts: list[torch.Tensor] = []
     for row, sample_index in enumerate(microbatch):
         total_length = int(total_lengths[sample_index])
         mask = _supervised_mask(rollout_data["loss_masks"][sample_index], total_length, device)
-        if ulysses_size > 1:
-            # token_nll is [B, L] (the local CP shard); align the complete
+        if cp_size > 1:
+            # token_nll is [B, L/cp] (the local CP shard); align the complete
             # per-sample mask to the same shard.
             nll_row = token_nll[row]
-            mask = _cp_local_mask(mask, ulysses_group, token_nll.size(1))
+            if kv_size > 1:
+                mask = _kv_cp_local_mask(mask, cp_group, input_ids.size(1))
+            else:
+                mask = _cp_local_mask(mask, cp_group, token_nll.size(1))
         else:
             nll_row = token_nll[row, : total_length - 1]
         nll_sums.append((nll_row * mask).sum())
         token_counts.append(mask.sum())
     nll_sums = torch.stack(nll_sums)
     token_counts = torch.stack(token_counts)
-    if ulysses_size > 1:
+    if cp_size > 1:
         from fsdp_turbo.distributed.context_parallel.loss import cp_all_reduce_forward_backward
 
-        nll_sums = cp_all_reduce_forward_backward(nll_sums, ulysses_group)
+        # Forward SUM (global NLL) with backward x CP-size to offset FSDP's
+        # CP-rank gradient averaging.
+        nll_sums = cp_all_reduce_forward_backward(nll_sums, cp_group)
         token_counts = token_counts.detach()
-        dist.all_reduce(token_counts, op=dist.ReduceOp.SUM, group=ulysses_group)
+        dist.all_reduce(token_counts, op=dist.ReduceOp.SUM, group=cp_group)
 
     if per_token_loss:
         # Normalize the raw token sum by the grad-free whole-step constant.
@@ -1002,33 +1197,38 @@ def sft_microbatch_nll_stats(
     """
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
-    mm_kwargs = _collate_multimodal_inputs(
-        rollout_data.get("multimodal_train_inputs"),
-        microbatch,
-        device,
-        preserve_vision_metadata=getattr(getattr(model, "model", model), "_relax_vision_metadata", False),
-    )
-
     input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+    cp_multiple = _kv_cp_pad_multiple(model)
+    if cp_multiple > 1:
+        input_ids, attention_mask = _kv_cp_pad_inputs(input_ids, attention_mask, cp_multiple, 0)
+    mm_kwargs = _collate_multimodal_for_model(
+        model, rollout_data.get("multimodal_train_inputs"), microbatch, input_ids, device
+    )
     targets = _chunked_sft_targets(model, input_ids, rollout_data, microbatch)
     token_nll = _forward_token_nll(model, input_ids, attention_mask, sft_targets=targets, **mm_kwargs)
 
     ulysses_group, _ulysses_rank, ulysses_size = _ulysses_cp_context()
+    kv_group, _kv_rank, kv_size = _kv_cp_context()
+    cp_group = kv_group if kv_size > 1 else ulysses_group
+    cp_size = kv_size if kv_size > 1 else ulysses_size
     nll_sums: list[torch.Tensor] = []
     token_counts: list[torch.Tensor] = []
     for row, sample_index in enumerate(microbatch):
         total_length = int(total_lengths[sample_index])
         mask = _supervised_mask(rollout_data["loss_masks"][sample_index], total_length, device)
-        if ulysses_size > 1:
+        if cp_size > 1:
             nll_row = token_nll[row]
-            mask = _cp_local_mask(mask, ulysses_group, token_nll.size(1))
+            if kv_size > 1:
+                mask = _kv_cp_local_mask(mask, cp_group, input_ids.size(1))
+            else:
+                mask = _cp_local_mask(mask, cp_group, token_nll.size(1))
         else:
             nll_row = token_nll[row, : total_length - 1]
         nll_sums.append((nll_row * mask).sum())
         token_counts.append(mask.sum())
     stats = torch.stack([torch.stack(nll_sums).sum(), torch.stack(token_counts).sum()])
-    if ulysses_size > 1:
-        dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=ulysses_group)
+    if cp_size > 1:
+        dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=cp_group)
     return float(stats[0].item()), int(stats[1].item())
 
 
@@ -1792,6 +1992,14 @@ def _is_qwen4_exp(hf_config) -> bool:
     return False
 
 
+def _is_deepseek_v41(hf_config) -> bool:
+    """DeepSeek-V4.1 (deepseek_v41) detection — plain or composite config."""
+    for candidate in (hf_config, getattr(hf_config, "text_config", None)):
+        if getattr(candidate, "model_type", "") in ("deepseek_v41", "deepseek_v41_text"):
+            return True
+    return False
+
+
 def _is_deepseek_v4(hf_config) -> bool:
     """DeepSeek-V4 (deepseek_v4) detection — plain or composite config."""
     for candidate in (hf_config, getattr(hf_config, "text_config", None)):
@@ -2423,6 +2631,73 @@ def _build_qwen4_exp_turbo(args, turbo_config, torch_dtype):
     return turbo
 
 
+def _selected_ops(ops_config) -> dict[str, Any]:
+    """Select the explicitly configured FSDPTurbo operator backends."""
+    from dataclasses import asdict
+
+    return {name: value for name, value in asdict(ops_config).items() if value is not None}
+
+
+def _build_deepseek_v41_turbo(args, turbo_config, torch_dtype):
+    """Build and wrap DeepSeek-V4.1 with fsdp_turbo's consolidated modeling.
+
+    V4.1 keeps the Host Engram tables on CPU and shards expert weights by EP, so
+    the model must stay off the accelerator until FSDPTurbo has wrapped it; only
+    the local shards are materialized afterwards.
+    """
+    from fsdp_turbo.fsdp_turbo import FSDPTurbo
+    from fsdp_turbo.models.deepseek.deepseek_v41 import (
+        build_deepseek_v41_model,
+        build_deepseek_v41_model_args,
+        initialize_deepseek_v41_model,
+        prepare_deepseek_v41_model_for_fsdp,
+    )
+    from transformers import AutoTokenizer
+
+    model_path = args.hf_checkpoint
+    config_path = turbo_config.model.config_path
+    if config_path and not os.path.isabs(config_path):
+        # A bare profile name (e.g. ``config_4l_384e.json``) lives beside the
+        # HuggingFace checkpoint passed with --hf-checkpoint.
+        config_path = os.path.join(model_path, config_path)
+    elif not config_path:
+        config_path = os.path.join(model_path, "config.json")
+
+    model_args = build_deepseek_v41_model_args(config_path=config_path, model_name_or_path=model_path)
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    model = build_deepseek_v41_model(
+        model_args=model_args,
+        tokenizer=tokenizer,
+        engram_storage_backend=turbo_config.model.engram_storage_backend,
+        use_fused_lightning_indexer_loss=turbo_config.model.use_fused_lightning_indexer_loss,
+        indexer_loss_coeff=turbo_config.model.indexer_loss_coeff,
+        ops=_selected_ops(turbo_config.ops),
+        use_fused_clipped_swiglu=turbo_config.model.use_fused_clipped_swiglu,
+        head_compute_dtype=turbo_config.model.head_compute_dtype,
+        chunk_loss=turbo_config.memory.chunk_loss,
+        chunk_loss_size=turbo_config.memory.chunk_loss_size,
+        context_parallel=getattr(turbo_config.distributed.cp_plan, "tnd_enabled", False),
+    )
+    _apply_param_freeze(model, args)
+
+    device = (
+        torch.device("cpu")
+        if getattr(turbo_config.distributed.fsdp_plan, "cpu_offload", False)
+        else make_current_torch_device()
+    )
+    model = prepare_deepseek_v41_model_for_fsdp(model, device=device, parameter_dtype=torch_dtype)
+    turbo = FSDPTurbo(config=turbo_config, model=model)
+    initialize_deepseek_v41_model(turbo.model, device=device, initialize_weights=False)
+    turbo.model.from_pretrained(
+        model_path,
+        strict=turbo_config.model.pretrained_strict,
+        engram_rows_per_chunk=turbo_config.model.pretrained_engram_rows_per_chunk,
+    )
+    _pin_fp_state_to_compute_dtype(turbo.model, turbo_config, torch_dtype)
+    logger.info("[deepseek_v41] meta model materialized with local shards and wrapped by FSDPTurbo")
+    return turbo
+
+
 def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Module:
     """Build the configured model and wrap it with FSDPTurbo."""
     # MoonEP's NPU backend still uses this legacy accelerator API.
@@ -2445,6 +2720,8 @@ def build_turbo_model(args: Namespace, turbo_config, hf_config) -> torch.nn.Modu
     logger.info(f"[fsdp_turbo] model.torch_dtype={raw_dtype!r} -> master dtype {torch_dtype}")
     if _is_qwen4_exp(hf_config):
         turbo = _build_qwen4_exp_turbo(args, turbo_config, torch_dtype)
+    elif _is_deepseek_v41(hf_config):
+        turbo = _build_deepseek_v41_turbo(args, turbo_config, torch_dtype)
     elif _is_deepseek_v4(hf_config):
         # 5L/256E ≈ 67 GiB BF16 — larger than one 61 GiB NPU — so the full
         # model cannot be moved to the accelerator before FSDP sharding.

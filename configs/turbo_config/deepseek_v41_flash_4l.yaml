@@ -1,0 +1,129 @@
+# DeepSeek-V4.1-Flash 4-layer SFT profile for the fsdp_turbo backend.
+# `model_name_or_path` is a local example; the builder reads --hf-checkpoint.
+model:
+  model_name_or_path: /mnt/sfs_turbo/wjc/dsv41_sft_2node/model_v41_bf16_1214_overlay
+  config_path: config_4l_384e.json
+  tokenizer_name_or_path: /mnt/sfs_turbo/wjc/dsv41_sft_2node/model_v41_bf16_1214_overlay
+  torch_dtype: bf16
+  head_compute_dtype: bf16
+  engram_storage_backend: host_offload
+  pretrained_strict: true
+  use_fused_clipped_swiglu: true
+optimizer:
+  optimizer_type: AdamW
+  weight_decay: 0.1
+  adam_beta1: 0.9
+  adam_beta2: 0.98
+  adam_epsilon: 1.0e-08
+  lr: 1.0e-06
+  warmup_ratio: 0.0
+  lr_scheduler_type: CosineAnnealingLR
+  min_lr: 1.0e-06
+  clip_grad: 1.0
+  clip_grad_norm_type: 2.0
+run:
+  memory_snapshot:
+    enable: true
+    start_step: 0
+    end_step: 1
+    save_path: /data/v41_mem_snap
+    dump_ranks:
+    - 0
+    stacks: all
+    max_entries: null
+    mem_info: false
+  seed: 42
+  max_steps: -1
+  logging_steps: 1
+distributed:
+  data_parallel_size: 1
+  fully_shard_parallel_size: 16
+  tensor_parallel_size: 1
+  ulysses_parallel_size: 1
+  kv_allgather_parallel_size: 1
+  expert_parallel_size: 16
+  expert_fully_shard_parallel_size: 1
+  expert_data_parallel_size: 1
+  fsdp_plan:
+    ignored_modules: []
+    apply_modules:
+      model.layers.{*}: {}
+      model.vision.blocks.{*}: {}
+      model.vision.patch_embed: {}
+      model.aligner: {}
+      model.embed: {}
+      model.head: {}
+    param_dtype: bf16
+    reduce_dtype: fp32
+    output_dtype: null
+    cast_forward_inputs: false
+    num_to_forward_prefetch: 1
+    num_to_backward_prefetch: 1
+    prefetch_modules:
+    - model.embed
+    - model.vision.patch_embed
+    - model.vision.blocks.{*}
+    - model.aligner
+    - model.layers.{*}
+    - model.head
+    hook_modules:
+    - model.layers.{*}
+    - model.vision.blocks.{*}
+    fsdp_implementation: custom
+  tp_plan:
+    colwise_parallel:
+    - model.layers.{*}.ffn.shared_experts.w1
+    - model.layers.{*}.ffn.shared_experts.w3
+    rowwise_parallel:
+    - model.layers.{*}.ffn.shared_experts.w2
+    sequence_parallel: []
+  ep_plan:
+    apply_modules:
+    - model.layers.{*}.ffn.experts
+    dispatcher: chunkmoe
+    fixed_router: false
+    moe_chunk_size: 512
+    chunk_moe_recompute: true
+    reuse_dispatch_splits: true
+    apply_efsdp_modules:
+    - model.layers.{*}.ffn.experts
+  cp_plan:
+    ulysses_function_patches: []
+    kv_allgather_function_patches: []
+    loss_function_patches: []
+ops:
+  compressor: eager
+  sparse_flash_mla: eager
+  lightning_indexer_v2: ascendc
+  sparse_lightning_indexer: ascendc
+  hf32_linear: ascendc
+  einsum: eager
+  vision_flash_attention: ascendc
+  rope: ascendc
+  inplace_rope: eager
+  partial_rope: eager
+  mhc_pre_sinkhorn_premix: eager
+  mhc_post: ascendc
+  engram_gate: eager
+  sqrtsoftplus_router: eager
+  clipped_swiglu: ascendc
+memory:
+  chunk_batch: true
+  chunk_batch_plan:
+    chunk_mbs: 1
+    apply_modules:
+    - model.head
+    batch_dim: 1
+    chunk_arg_indexes:
+    - 0
+    chunk_kwarg_names: []
+  chunk_loss: false
+  chunk_loss_size: 512
+  recompute: true
+  recompute_plan:
+    apply_modules:
+    - model.layers.{*}
+    flatten_inputs: true
+    early_stop: false
+quantization:
+  quantization_plan: null

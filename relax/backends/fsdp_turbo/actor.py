@@ -141,11 +141,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
         self.rollout_manager = None
 
         # Heavy optional dependency: imported inside the actor process only.
-        from transformers import AutoConfig, AutoTokenizer
+        from transformers import AutoTokenizer
+
+        from relax.models import load_training_hf_config
 
         prepare_model_maybe_update_args(args)
         turbo_config = load_turbo_config(args.turbo_config)
-        self.hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+        # V4.1 registers a training config that differs from the inference
+        # registration; use the same loader as the Megatron actor.
+        self.hf_config = load_training_hf_config(args.hf_checkpoint)
         # CP is SFT-only because GRPO logprob/advantage handling is not CP-aware;
         # qwen4_exp shards fused sequences natively in its consolidated modeling.
         validate_turbo_config(turbo_config, allow_cp=is_sft_mode(args), native_cp=_is_qwen4_exp(self.hf_config))
@@ -269,25 +273,61 @@ class FSDPTurboTrainRayActor(TrainRayActor):
             # AdamWSwap allocates state eagerly, including for frozen CPU embeddings.
             params = [param for param in params if param.requires_grad]
 
-        self.optimizer = OptimizerFactory.create(
-            optimizer_config.optimizer_type,
-            params,
-            lr=optimizer_config.lr,
-            weight_decay=optimizer_config.weight_decay,
-            betas=(optimizer_config.adam_beta1, optimizer_config.adam_beta2),
-            eps=optimizer_config.adam_epsilon,
+        optimizer_kwargs = {
+            "lr": optimizer_config.lr,
+            "weight_decay": optimizer_config.weight_decay,
+            "betas": (optimizer_config.adam_beta1, optimizer_config.adam_beta2),
+            "eps": optimizer_config.adam_epsilon,
             **optimizer_options(turbo_config),
-        )
-        hook_optimizer_step(self.turbo, self.optimizer)
+        }
+        # Models with Host Engram tables (DeepSeek-V4.1) route the dense params
+        # and the sparse table rows to separate optimizers; everything else
+        # keeps the regular single optimizer.
+        engram_tables = [module for module in self.turbo.modules() if getattr(module, "uses_host_offload", False)]
+        if engram_tables:
+            from fsdp_turbo.models.deepseek.deepseek_v41.engram.engram_optimizer import (
+                EngramSchedulerContainer,
+                register_engram_optimizers,
+            )
+
+            register_engram_optimizers(OptimizerFactory)
+            self.optimizer = OptimizerFactory.create(
+                "EngramOptimizer",
+                self.turbo,
+                engram_tables,
+                dense_optimizer_type=optimizer_config.optimizer_type,
+                **optimizer_kwargs,
+            )
+            hook_optimizer_step(self.turbo, self.optimizer.dense_optimizer)
+        else:
+            self.optimizer = OptimizerFactory.create(
+                optimizer_config.optimizer_type,
+                params,
+                **optimizer_kwargs,
+            )
+            hook_optimizer_step(self.turbo, self.optimizer)
         total_steps = (
             int(turbo_config.run.max_steps) if int(turbo_config.run.max_steps) > 0 else max(int(args.num_rollout), 1)
         )
-        self.lr_scheduler = SchedulerFactory.create(
-            optimizer_config.lr_scheduler_type,
-            self.optimizer,
-            T_max=total_steps,
-            eta_min=optimizer_config.min_lr,
-        )
+        if engram_tables:
+            self.lr_scheduler = EngramSchedulerContainer(
+                [
+                    SchedulerFactory.create(
+                        optimizer_config.lr_scheduler_type,
+                        optimizer,
+                        T_max=total_steps,
+                        eta_min=optimizer_config.min_lr,
+                    )
+                    for optimizer in self.optimizer.checkpoint_optimizers
+                ]
+            )
+        else:
+            self.lr_scheduler = SchedulerFactory.create(
+                optimizer_config.lr_scheduler_type,
+                self.optimizer,
+                T_max=total_steps,
+                eta_min=optimizer_config.min_lr,
+            )
         # The factory has no warmup, so match Megatron: linear warmup, then cosine over
         # total_steps - warmup_span. Keep warmup_span fractional and step after optimizer.step().
         warmup_span = float(getattr(optimizer_config, "warmup_steps", 0) or 0)
@@ -316,7 +356,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
                 # megatron cosine: min_lr + (max_lr - min_lr) * (1 + cos(pi * progress / decay)) / 2.
                 return min_lr + (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress / decay_span)) / 2.0
 
-            self.lr_scheduler = MegatronParityWarmupCosineScheduler(self.optimizer, _warmup_cosine_lr)
+            if engram_tables:
+                self.lr_scheduler = EngramSchedulerContainer(
+                    [
+                        MegatronParityWarmupCosineScheduler(optimizer, _warmup_cosine_lr)
+                        for optimizer in self.optimizer.checkpoint_optimizers
+                    ]
+                )
+            else:
+                self.lr_scheduler = MegatronParityWarmupCosineScheduler(self.optimizer, _warmup_cosine_lr)
             logger.info(
                 f"[fsdp_turbo] lr warmup enabled: {warmup_span:g} step(s) ramping from 0, then cosine decay "
                 f"to {optimizer_config.min_lr} over {decay_span:g} steps (megatron WarmupDecayLR parity)"
@@ -458,8 +506,15 @@ class FSDPTurboTrainRayActor(TrainRayActor):
     def _aligned_microbatches(self, lengths: list[int], max_tokens: int | None) -> list[list[int]]:
         from .data_parallel import align_microbatches
 
-        micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
-        microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
+        kv_cp_size = int(self.parallel_state.get_group_size("kvallgather") or 1)
+        if kv_cp_size > 1:
+            # fsdp_turbo requires data.batch_size == 1 under KV-AllGather CP:
+            # every rank of a CP group replays one sample and owns a slice of
+            # it, so token-budget packing must not merge samples.
+            microbatches = build_microbatches(lengths, None, 1)
+        else:
+            micro_batch_size = self.args.micro_batch_size if is_sft_mode(self.args) or not max_tokens else None
+            microbatches = build_microbatches(lengths, max_tokens, micro_batch_size)
         counts = [None] * dist.get_world_size()
         dist.all_gather_object(counts, (len(microbatches), len(lengths)), group=get_gloo_group())
         return align_microbatches(microbatches, counts)

@@ -105,7 +105,11 @@ def get_turbo_dp_size(args) -> int:
         raise ValueError("fsdp_turbo does not support KDA P2P; keep distributed.kda_p2p_parallel_size=1.")
     replicas = int(distributed.get("data_parallel_size") or 1)
     shards = int(distributed.get("fully_shard_parallel_size") or 1)
-    context = int(distributed.get("ulysses_parallel_size") or 1)
+    # KV-AllGather CP shares the "data" mesh axis with Ulysses:
+    # fsdp_turbo builds ('data', 'kvallgather', 'ulysses', 'ctp'), so the
+    # input-data group size is world / (kv_allgather * ulysses * tp).
+    kv_context = int(distributed.get("kv_allgather_parallel_size") or 1)
+    context = kv_context * int(distributed.get("ulysses_parallel_size") or 1)
     tensor = int(distributed.get("tensor_parallel_size") or 1)
     resource = args.resource or {}
     world_size = int(resource["actor"][1]) if "actor" in resource else replicas * shards * tensor
@@ -185,7 +189,9 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
     Ulysses CP is SFT-only: Relax feeds whole batches and the model forward
     must shard internally, either natively (``native_cp``) or via
     ``module_patches``. Qwen4 SFT chunked projection also supports Ulysses,
-    with TP=1. GRPO, KCP and KV-allgather CP remain unsupported.
+    with TP=1. KV-allgather CP is supported for SFT as well (CP-aware targets,
+    supervision masks and loss reduction in this backend plus CP-partner data
+    replay in actor.py); GRPO and KCP remain unsupported.
     """
     distributed = config.distributed
     if int(getattr(distributed, "kda_p2p_parallel_size", 1) or 1) > 1:
@@ -210,10 +216,24 @@ def validate_turbo_config(config: "FSDPTurboConfig", allow_cp: bool = False, nat
                 raise ValueError(f"fsdp_turbo RL currently requires distributed.{field}=1.")
     if getattr(distributed, "kcp_parallel_size", 1) > 1:
         raise ValueError("fsdp_turbo backend does not support KCP in Relax; keep distributed.kcp_parallel_size=1.")
-    # TODO: Support combined CP after aligning data slots, targets/masks, loss
-    # reductions and evaluation deduplication with the complete CP group.
-    if getattr(distributed, "kv_allgather_parallel_size", 1) > 1:
-        raise ValueError("fsdp_turbo backend does not yet support KV-allgather CP; keep it at 1.")
+    # KV-AllGather CP is SFT-only. The CP-aware pieces live in this backend:
+    # model_utils shards next-token targets/supervision masks with the model's
+    # contiguous sequence shard and reduces the NLL over the CP group, actor.py
+    # replays one sample across CP partners (the "data" mesh axis) with one
+    # sample per microbatch (data.batch_size == 1). Model wiring, attention KV
+    # exchange and gradient compensation come from fsdp_turbo itself.
+    kv_size = int(getattr(distributed, "kv_allgather_parallel_size", 1) or 1)
+    if kv_size > 1:
+        if not allow_cp:
+            raise ValueError(
+                "KV-allgather context parallel is supported for SFT only: the GRPO "
+                "logprob/advantage path is not CP-aware. Set "
+                "distributed.kv_allgather_parallel_size=1 for RL runs."
+            )
+        if int(getattr(distributed, "ulysses_parallel_size", 1) or 1) != 1:
+            raise ValueError(
+                "KV-allgather CP owns the whole sequence axis; keep distributed.ulysses_parallel_size=1."
+            )
     ulysses_size = int(getattr(distributed, "ulysses_parallel_size", 1) or 1)
     if ulysses_size > 1:
         if not allow_cp:
